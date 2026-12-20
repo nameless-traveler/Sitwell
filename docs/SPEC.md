@@ -4,8 +4,8 @@
 Run quietly in the background, watch through the webcam, and gently nudge the user about: slouching or forward head, sitting too close to the screen, low blink rate, and missed 20-20-20 breaks (every 20 min, look 20 ft away for 20 s). Useful all day without being annoying.
 
 ## Hard rules (never violated)
-- **Privacy.** Frames are processed in memory only: never written to disk, never sent over a network, no telemetry. Only numbers (scores, counts, timestamps) and landmark sequences are stored.
-- **Budget** (dev laptop, 5-minute active run, camera on, numbers reported by the user): average CPU ≤ 15% (100% = one core, as reported by psutil), peak RSS ≤ 400 MB. Away or paused: ≤ 2% CPU and camera released. If a target proves infeasible, measure and propose a new one; don't quietly miss it.
+- **Privacy.** Frames are processed in memory only: never written to disk, never sent over a network, no telemetry. Only numbers (scores, counts, timestamps) and landmark sequences are stored. Real recordings stay local (`recordings/` is gitignored); only synthetic fixtures are committed, because the repo is public.
+- **Budget** (dev laptop, 5-minute active run, camera on, numbers reported by the user): average CPU ≤ 15% (100% = one core; the run report also shows the share of all CPUs), peak RSS ≤ 400 MB. Away or paused: ≤ 2% CPU and camera released. If a target proves infeasible, measure and propose a new one; don't quietly miss it.
 - **No nagging.** Nudges are rate-limited with cooldowns (same kind at most once per 10 min by default, configurable).
 - **One config file** with sane defaults; all thresholds live there.
 

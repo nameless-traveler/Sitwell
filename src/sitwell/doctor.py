@@ -9,6 +9,9 @@ import platform
 import shutil
 import sys
 from dataclasses import dataclass
+from pathlib import Path
+
+from sitwell import models
 
 # Import names probed by the doctor. Each must import cleanly for Sitwell to work.
 PROBED_MODULES = ("mediapipe", "cv2", "numpy")
@@ -46,7 +49,8 @@ def session_info() -> dict[str, str]:
     }
 
 
-def collect() -> dict:
+def collect(models_dir: Path | None = None) -> dict:
+    models_dir = models_dir or models.default_models_dir()
     return {
         "python": platform.python_version(),
         "platform": platform.platform(),
@@ -54,6 +58,8 @@ def collect() -> dict:
         "cameras": camera_devices(),
         "session": session_info(),
         "notify_send": shutil.which("notify-send"),
+        "models_dir": str(models_dir),
+        "models": models.check_models(models_dir),
     }
 
 
@@ -67,6 +73,12 @@ def render(info: dict) -> str:
     session = info["session"]
     lines.append(f"session       {session['session_type']} / {session['desktop']}")
     lines.append(f"notify-send   {info['notify_send'] or 'not found'}")
+    if "models_dir" in info:
+        lines.append(f"models dir    {info['models_dir']}")
+        for status in info.get("models", []):
+            label = f"{status.spec.key} model"
+            state = "ok" if status.ok else status.state.upper()
+            lines.append(f"{label:<13} {state}")
     return "\n".join(lines)
 
 
@@ -75,8 +87,8 @@ def is_healthy(info: dict) -> bool:
     return all(mod.ok for mod in info["modules"])
 
 
-def main() -> int:
-    info = collect()
+def main(models_dir: Path | None = None) -> int:
+    info = collect(models_dir)
     print(render(info))
     return 0 if is_healthy(info) else 1
 
