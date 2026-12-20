@@ -1,3 +1,5 @@
+from pathlib import Path
+
 from sitwell import doctor
 
 
@@ -51,3 +53,26 @@ def test_render_lists_every_probed_module_and_flags_failures():
     assert "x11 / XFCE" in text
     assert "not found" in text
     assert not doctor.is_healthy(info)
+
+
+def test_render_lists_model_status_when_present():
+    from sitwell import models
+
+    ok = models.ModelStatus(models.FACE_MODEL, Path("/m/face_landmarker.task"), models.OK)
+    missing = models.ModelStatus(
+        models.POSE_MODEL, Path("/m/pose_landmarker_lite.task"), models.MISSING
+    )
+    info = {
+        "python": "3.13.0",
+        "platform": "p",
+        "modules": [],
+        "cameras": [],
+        "session": {"session_type": "x11", "desktop": "XFCE"},
+        "notify_send": None,
+        "models_dir": "/m",
+        "models": [ok, missing],
+    }
+    text = doctor.render(info)
+    assert "models dir    /m" in text
+    assert "face model    ok" in text
+    assert "pose model    MISSING" in text
