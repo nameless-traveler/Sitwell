@@ -1,12 +1,23 @@
 from pathlib import Path
 
+import numpy as np
 import pytest
 
-from sitwell import __version__, cli, recording, synthetic
+from sitwell import __version__, cli, posture, recording, synthetic
 from sitwell.cli import main
+from sitwell.keypoints import N_FACE, Observation
 from sitwell.sources import ReplaySource
 
 FIXTURES = Path(__file__).parent / "fixtures"
+
+
+@pytest.fixture(autouse=True)
+def isolated_files(monkeypatch, tmp_path):
+    """Never touch the real settings, baseline or models during tests."""
+    for name in ("SITWELL_CONFIG", "SITWELL_BASELINE", "SITWELL_MODELS"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
 
 
 def test_version_flag(capsys):
@@ -19,7 +30,7 @@ def test_version_flag(capsys):
 def test_no_command_prints_help_and_succeeds(capsys):
     assert main([]) == 0
     out = capsys.readouterr().out
-    for command in ("doctor", "run", "record", "replay", "synth"):
+    for command in ("doctor", "run", "record", "replay", "synth", "calibrate", "posture", "config"):
         assert command in out
 
 
@@ -103,7 +114,7 @@ def test_no_pose_only_needs_the_face_model(monkeypatch, capsys, tmp_path):
 
 
 def test_synthetic_kinds_are_all_offered():
-    assert set(synthetic.KINDS) == {"good", "slouch", "absent"}
+    assert set(synthetic.KINDS) == {"good", "slouch", "absent", "lean_in", "hunch", "episode"}
 
 
 def test_new_live_options_have_sensible_defaults():
@@ -133,3 +144,174 @@ def test_run_shows_where_the_cpu_time_goes(monkeypatch, capsys):
     assert "cost/frame" in out and "typical" in out and "first call" in out
     assert "face" in out and "other" in out and "total" in out
     assert "of one core" in out
+
+
+# --- config, calibrate and posture ----------------------------------------------------------
+
+
+def calibrated(tmp_path, name="b.json"):
+    path = tmp_path / name
+    assert main(["calibrate", "--from", str(FIXTURES / "good.jsonl"), "--baseline", str(path)]) == 0
+    return path
+
+
+def test_config_shows_defaults_when_there_is_no_file(capsys):
+    assert main(["config"]) == 0
+    out = capsys.readouterr().out
+    assert "not found, so these are the defaults" in out
+    assert "[posture]" in out and "bad_seconds = 20.0" in out
+
+
+def test_config_shows_values_from_a_file(capsys, tmp_path):
+    path = tmp_path / "mine.toml"
+    path.write_text("[posture]\nbad_seconds = 45\n")
+    assert main(["config", "--config", str(path)]) == 0
+    out = capsys.readouterr().out
+    assert "bad_seconds = 45.0" in out and "(found)" in out
+
+
+def test_config_with_a_typo_fails_cleanly(capsys, tmp_path):
+    path = tmp_path / "mine.toml"
+    path.write_text("[posture]\nbad_secs = 45\n")
+    assert main(["config", "--config", str(path)]) == 2
+    assert "unknown posture setting" in capsys.readouterr().err
+
+
+def test_calibrate_from_a_recording_saves_a_baseline(capsys, tmp_path):
+    path = calibrated(tmp_path)
+    out = capsys.readouterr().out
+    assert "baseline saved to" in out and "neck ratio  0.87" in out
+    assert posture.load_baseline(path).face_height == pytest.approx(0.26, abs=0.002)
+
+
+def test_calibrate_seconds_overrides_the_window(tmp_path):
+    path = tmp_path / "b.json"
+    code = main(
+        [
+            "calibrate",
+            "--from",
+            str(FIXTURES / "good.jsonl"),
+            "--baseline",
+            str(path),
+            "--seconds",
+            "3",
+        ]
+    )
+    assert code == 0
+    assert posture.load_baseline(path).frames_total == 13
+
+
+def test_calibrate_fails_cleanly_when_nobody_is_there(capsys, tmp_path):
+    code = main(
+        [
+            "calibrate",
+            "--from",
+            str(FIXTURES / "absent.jsonl"),
+            "--baseline",
+            str(tmp_path / "b.json"),
+        ]
+    )
+    assert code == 2
+    assert "face was found in only" in capsys.readouterr().err
+    assert not (tmp_path / "b.json").exists()
+
+
+def test_calibrate_from_a_missing_file_fails_cleanly(capsys, tmp_path):
+    code = main(
+        [
+            "calibrate",
+            "--from",
+            str(tmp_path / "nope.jsonl"),
+            "--baseline",
+            str(tmp_path / "b.json"),
+        ]
+    )
+    assert code == 2
+    assert "sitwell:" in capsys.readouterr().err
+
+
+def test_live_calibration_uses_the_camera_source(monkeypatch, capsys, tmp_path):
+    monkeypatch.setattr(cli, "open_live_source", lambda args: ReplaySource(FIXTURES / "good.jsonl"))
+    path = tmp_path / "b.json"
+    assert main(["calibrate", "--baseline", str(path)]) == 0
+    assert "hold still" in capsys.readouterr().out
+    assert path.exists()
+
+
+def test_posture_replay_prints_events_and_a_summary(capsys, tmp_path):
+    baseline = calibrated(tmp_path)
+    capsys.readouterr()
+    code = main(
+        ["posture", "--baseline", str(baseline), "--replay", str(FIXTURES / "episode.jsonl")]
+    )
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "RAISED  slouch" in out and "CLEARED slouch" in out
+    assert "RAISED  too_close" in out and "CLEARED too_close" in out
+    assert "events      raised: slouch 1, too_close 1" in out
+    assert "neck" in out  # the status lines
+
+
+def test_posture_follows_the_settings_file(capsys, tmp_path):
+    baseline = calibrated(tmp_path)
+    config = tmp_path / "patient.toml"
+    config.write_text("[posture]\nbad_seconds = 100\n")
+    capsys.readouterr()
+    code = main(
+        [
+            "posture",
+            "--baseline",
+            str(baseline),
+            "--config",
+            str(config),
+            "--replay",
+            str(FIXTURES / "episode.jsonl"),
+        ]
+    )
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "RAISED" not in out and "events      raised: none" in out
+
+
+def test_posture_without_a_baseline_says_to_calibrate(capsys, tmp_path):
+    code = main(
+        [
+            "posture",
+            "--baseline",
+            str(tmp_path / "none.json"),
+            "--replay",
+            str(FIXTURES / "good.jsonl"),
+        ]
+    )
+    assert code == 2
+    assert "sitwell calibrate" in capsys.readouterr().err
+
+
+def test_live_posture_reports_events_and_resources(monkeypatch, capsys, tmp_path):
+    baseline = calibrated(tmp_path)
+    capsys.readouterr()
+    monkeypatch.setattr(
+        cli, "open_live_source", lambda args: ReplaySource(FIXTURES / "episode.jsonl")
+    )
+    assert main(["posture", "--baseline", str(baseline)]) == 0
+    out = capsys.readouterr().out
+    assert "RAISED  slouch" in out
+    assert "Average CPU" in out and "Peak RAM" in out
+
+
+def test_posture_warns_when_the_baseline_has_no_shoulders(capsys, tmp_path):
+    frames = []
+    for obs in synthetic.generate("good", 30):
+        points = obs.points.copy()
+        points[N_FACE:] = np.nan
+        frames.append(Observation(obs.t, points))
+    face_only = tmp_path / "face_only.jsonl"
+    recording.write_recording(face_only, frames)
+    baseline = tmp_path / "b.json"
+    assert main(["calibrate", "--from", str(face_only), "--baseline", str(baseline)]) == 0
+    assert "slouch detection is off" in capsys.readouterr().out
+    assert (
+        main(["posture", "--baseline", str(baseline), "--replay", str(FIXTURES / "good.jsonl")])
+        == 0
+    )
+    assert "slouch detection is off" in capsys.readouterr().out
