@@ -55,7 +55,7 @@ def test_unknown_kind_is_rejected():
         synthetic.generate("dancing")
 
 
-@pytest.mark.parametrize("kind", synthetic.KINDS)
+@pytest.mark.parametrize("kind", synthetic.FIXTURE_KINDS)
 def test_committed_fixtures_match_the_generator(kind):
     meta = {"source": "synthetic", "kind": kind, "fps": 4.0}
     expected = recording.dumps(synthetic.generate(kind), meta)

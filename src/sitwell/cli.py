@@ -5,16 +5,28 @@ from __future__ import annotations
 import argparse
 import signal
 import sys
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections import Counter
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
 from sitwell import __version__, doctor, models, synthetic
+from sitwell.config import ConfigError, default_config_path, load_config, to_toml
+from sitwell.keypoints import Observation
 from sitwell.models import ModelError
+from sitwell.posture import (
+    CalibrationError,
+    PostureMonitor,
+    baseline_path,
+    calibrate,
+    describe,
+    load_baseline,
+    save_baseline,
+)
 from sitwell.recording import observation_digest, read_recording, write_recording
 from sitwell.resources import ResourceMeter, ResourceReport, StageTimer
-from sitwell.sources import CameraError, CameraSource
+from sitwell.sources import CameraError, CameraSource, ReplaySource
 
 HEARTBEAT_SECONDS = 5.0
 
@@ -74,8 +86,30 @@ def build_parser() -> argparse.ArgumentParser:
     synth = sub.add_parser("synth", help="write a synthetic recording (used as a test fixture)")
     synth.add_argument("kind", choices=synthetic.KINDS)
     synth.add_argument("output", type=Path)
-    synth.add_argument("--seconds", type=float, default=30.0)
+    synth.add_argument("--seconds", type=float, help="length (default: 30, or 65 for the episode)")
     synth.add_argument("--fps", type=float, default=4.0)
+    config_opt = argparse.ArgumentParser(add_help=False)
+    config_opt.add_argument("--config", type=Path, help="settings file (TOML)")
+    baseline_opt = argparse.ArgumentParser(add_help=False)
+    baseline_opt.add_argument("--baseline", type=Path, help="where your calibration is kept")
+
+    sub.add_parser("config", parents=[config_opt], help="show the effective settings")
+
+    calibrate_cmd = sub.add_parser(
+        "calibrate",
+        parents=[live, config_opt, baseline_opt],
+        help="sit well and hold still to record your personal baseline",
+    )
+    calibrate_cmd.add_argument(
+        "--from", dest="from_file", type=Path, help="calibrate from a recording, not the camera"
+    )
+
+    posture_cmd = sub.add_parser(
+        "posture",
+        parents=[live, config_opt, baseline_opt],
+        help="watch your posture and print events as they are raised and cleared",
+    )
+    posture_cmd.add_argument("--replay", type=Path, help="use a recording instead of the camera")
     return parser
 
 
@@ -111,7 +145,13 @@ def open_live_source(args: argparse.Namespace) -> CameraSource:
     return source
 
 
-def _drive(source, seconds: float | None, collected: list | None = None) -> Tally:
+def _drive(
+    source,
+    seconds: float | None,
+    collected: list | None = None,
+    on_observation: Callable[[Observation], None] | None = None,
+    heartbeat: Callable[[Observation, Tally], str] | None = None,
+) -> Tally:
     """Pull observations until `seconds` have passed or Ctrl-C, printing a line every 5 s."""
     tally = Tally()
     last_beat = 0.0
@@ -123,17 +163,32 @@ def _drive(source, seconds: float | None, collected: list | None = None) -> Tall
             tally.duration = obs.t
             if collected is not None:
                 collected.append(obs)
+            if on_observation is not None:
+                on_observation(obs)
             if obs.t - last_beat >= HEARTBEAT_SECONDS:
                 last_beat = obs.t
-                fps = tally.frames / obs.t if obs.t > 0 else 0.0
-                face = "yes" if obs.face_found else "no"
-                pose = "yes" if obs.pose_found else "no"
-                print(f"[{obs.t:6.1f}s] face {face} | pose {pose} | {fps:.1f} fps", flush=True)
+                print(
+                    heartbeat(obs, tally) if heartbeat else _basic_heartbeat(obs, tally), flush=True
+                )
             if seconds is not None and obs.t >= seconds:
                 break
     except KeyboardInterrupt:
         print("\nstopping...")
     return tally
+
+
+def _basic_heartbeat(obs: Observation, tally: Tally) -> str:
+    fps = tally.frames / obs.t if obs.t > 0 else 0.0
+    face = "yes" if obs.face_found else "no"
+    pose = "yes" if obs.pose_found else "no"
+    return f"[{obs.t:6.1f}s] face {face} | pose {pose} | {fps:.1f} fps"
+
+
+def _replay_source(path: Path) -> ReplaySource:
+    try:
+        return ReplaySource(path)
+    except (OSError, ValueError) as exc:
+        raise CliError(str(exc)) from exc
 
 
 def _format_ms(values: dict[str, float]) -> str:
@@ -216,7 +271,86 @@ def cmd_synth(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_config(args: argparse.Namespace) -> int:
+    config = load_config(args.config)
+    path = args.config or default_config_path()
+    status = "found" if path.is_file() else "not found, so these are the defaults"
+    print(f"# settings file: {path} ({status})")
+    print(to_toml(config), end="")
+    return 0
+
+
+def cmd_calibrate(args: argparse.Namespace) -> int:
+    config = load_config(args.config)
+    seconds = args.seconds or config.posture.calibration_seconds
+    settings = replace(config.posture, calibration_seconds=seconds)
+    if args.from_file:
+        source = _replay_source(args.from_file)
+    else:
+        print(f"Sit the way you want to sit and hold still for {seconds:g} seconds...", flush=True)
+        source = open_live_source(args)
+    with source:
+        try:
+            baseline = calibrate(source, settings)
+        except KeyboardInterrupt as exc:
+            raise CliError("calibration cancelled") from exc
+    baseline = replace(baseline, created=datetime.now(UTC).isoformat(timespec="seconds"))
+    path = args.baseline or baseline_path()
+    save_baseline(path, baseline)
+    print(f"baseline saved to {path}")
+    print(
+        f"face size   {baseline.face_width:.3f} x {baseline.face_height:.3f} "
+        "(width x height, as a fraction of the image)"
+    )
+    if baseline.neck_ratio is None:
+        print("neck ratio  not measured: shoulders were not visible, so slouch detection is off")
+    else:
+        print(
+            f"neck ratio  {baseline.neck_ratio:.3f} "
+            "(face centre to shoulder line, in shoulder widths)"
+        )
+    print(f"frames used {baseline.frames_used} of {baseline.frames_total}")
+    return 0
+
+
+def cmd_posture(args: argparse.Namespace) -> int:
+    config = load_config(args.config)
+    baseline = load_baseline(args.baseline or baseline_path())
+    monitor = PostureMonitor(baseline, config.posture)
+    print(monitor.limits_line(config.posture))
+    if baseline.neck_ratio is None:
+        print("note: no shoulders were visible at calibration, so slouch detection is off")
+    replaying = args.replay is not None
+    source = _replay_source(args.replay) if replaying else open_live_source(args)
+    events = []
+
+    def on_observation(obs: Observation) -> None:
+        for event in monitor.update(obs):
+            events.append(event)
+            print(f"[{event.t:6.1f}s] {describe(event)}", flush=True)
+
+    with source:
+        meter = ResourceMeter()
+        meter.start()
+        tally = _drive(
+            source,
+            args.seconds,
+            on_observation=on_observation,
+            heartbeat=lambda obs, _tally: monitor.status_line(obs.t),
+        )
+        report = None if replaying else meter.stop()
+        timer = getattr(source, "timer", None)
+    raised = Counter(event.detector for event in events if event.active)
+    summary = ", ".join(f"{name} {count}" for name, count in raised.items()) or "none"
+    print(f"events      raised: {summary}")
+    _print_summary(tally, report, timer)
+    return 0
+
+
 HANDLERS = {
+    "config": cmd_config,
+    "calibrate": cmd_calibrate,
+    "posture": cmd_posture,
     "doctor": cmd_doctor,
     "run": cmd_run,
     "record": cmd_record,
@@ -234,6 +368,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     try:
         return handler(args)
-    except (ModelError, CameraError, CliError) as exc:
+    except (ModelError, CameraError, CliError, ConfigError, CalibrationError) as exc:
         print(f"sitwell: {exc}", file=sys.stderr)
         return 2

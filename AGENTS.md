@@ -25,6 +25,7 @@ If a step fails, or anything must be downloaded or installed locally (packages, 
 - **Nothing is done without proof:** a passing test or a measured number. Run the project's check command (created in S0) before handing anything to the user.
 - **Ask the user only** for (a) product decisions the spec leaves open, or (b) things that need their camera, body or desktop (recording fixtures, live acceptance checks). Batch questions in one message, each with your recommended default. Otherwise decide and log it.
 - **Privacy and budget rules in the spec are hard.** Never weaken them to make something easier.
+- **README:** update it in the same slice whenever behaviour a user sees changes.
 - **License:** MIT (`LICENSE`). Keep dependencies MIT-compatible (no GPL/AGPL) and log each new dependency's license under Decisions.
 - **Save tokens:** use targeted grep/tail instead of re-reading big files or logs. Keep this file under ~60 lines and STATUS under ~80 (compact old entries).
 - **Rule of three:** when you run the same multi-step workflow a third time (e.g. record a fixture, replay it, run the tests), turn it into a reusable skill or script in whatever form your harness supports. Keep it short and single-purpose, and add one line under "Tools" in STATUS.

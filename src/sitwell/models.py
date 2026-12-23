@@ -10,6 +10,8 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from sitwell import paths
+
 
 class ModelError(RuntimeError):
     """A model file is missing or does not match its pinned checksum."""
@@ -66,8 +68,7 @@ def default_models_dir() -> Path:
     override = os.environ.get("SITWELL_MODELS")
     if override:
         return Path(override).expanduser()
-    data_home = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
-    return Path(data_home) / "sitwell" / "models"
+    return paths.data_dir() / "models"
 
 
 def required_specs(use_pose: bool = True) -> tuple[ModelSpec, ...]:

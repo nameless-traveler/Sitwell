@@ -8,16 +8,26 @@ import numpy as np
 
 from sitwell.keypoints import KEYPOINTS, N_KEYPOINTS, Observation
 
-KINDS = ("good", "slouch", "absent")
+# good: upright. slouch: head forward, down and closer, shoulders up. lean_in: only closer to the
+# screen. hunch: only head down and shoulders up. absent: nobody there. episode: a timeline.
+KINDS = ("good", "slouch", "absent", "lean_in", "hunch", "episode")
+FIXTURE_KINDS = ("good", "slouch", "absent", "episode")  # the ones committed under tests/fixtures
+DEFAULT_SECONDS = {"episode": 65.0}  # every other kind defaults to 30 s
+
+# The episode: a 2 s glitch early on (must raise nothing), then a sustained slouch, then recovery.
+_EPISODE = (("good", 10.0), ("slouch", 2.0), ("good", 8.0), ("slouch", 30.0), ("good", 15.0))
 
 # Geometry in normalized image coordinates (x right, y down), facing the camera.
 _EYE_WIDTH = 0.038
 _EYE_OPEN_RATIO = 0.30  # eye aspect ratio of an open eye
 
-_SLOUCH_HEAD_SCALE = 1.25  # the face looks bigger: the head moved toward the screen
-_SLOUCH_HEAD_DROP = 0.07  # and down
-_SLOUCH_SHOULDER_RISE = -0.03
-_SLOUCH_SHOULDER_SPREAD = 1.08
+# Posture presets: (face scale, head drop, shoulder rise, shoulder spread), relative to upright.
+# A bigger face means the head moved toward the screen; a drop moves it down in the image.
+_PRESETS = {
+    "slouch": (1.25, 0.07, -0.03, 1.08),
+    "lean_in": (1.30, 0.0, 0.0, 1.0),
+    "hunch": (1.0, 0.08, -0.03, 1.0),
+}
 
 
 def _eye(outer_x: float, centre_y: float, direction: int) -> list[tuple[float, float, float]]:
@@ -50,23 +60,43 @@ def _upright() -> dict[str, tuple[float, float, float]]:
     return points
 
 
-def _slouched(upright: dict[str, tuple[float, float, float]]):
+def _posture(
+    upright: dict[str, tuple[float, float, float]],
+    head_scale: float,
+    head_drop: float,
+    shoulder_rise: float,
+    shoulder_spread: float,
+):
     out = {}
     cx, cy = 0.5, 0.45
     for name, (x, y, z) in upright.items():
         if name.startswith("shoulder"):
-            out[name] = (
-                0.5 + (x - 0.5) * _SLOUCH_SHOULDER_SPREAD,
-                y + _SLOUCH_SHOULDER_RISE,
-                z,
-            )
+            out[name] = (0.5 + (x - 0.5) * shoulder_spread, y + shoulder_rise, z)
         else:
             out[name] = (
-                cx + (x - cx) * _SLOUCH_HEAD_SCALE,
-                cy + (y - cy) * _SLOUCH_HEAD_SCALE + _SLOUCH_HEAD_DROP,
-                z * _SLOUCH_HEAD_SCALE,
+                cx + (x - cx) * head_scale,
+                cy + (y - cy) * head_scale + head_drop,
+                z * head_scale,
             )
     return out
+
+
+def _base_for(kind: str) -> dict[str, tuple[float, float, float]]:
+    if kind == "good":
+        return _upright()
+    return _posture(_upright(), *_PRESETS[kind])
+
+
+def _kind_at(kind: str, t: float) -> str:
+    """The posture shown at time t: the kind itself, or the scheduled one for an episode."""
+    if kind != "episode":
+        return kind
+    elapsed = 0.0
+    for segment_kind, length in _EPISODE:
+        elapsed += length
+        if t < elapsed:
+            return segment_kind
+    return _EPISODE[-1][0]
 
 
 def _jitter(t: float, group: int, axis: int) -> float:
@@ -81,17 +111,20 @@ def _jitter(t: float, group: int, axis: int) -> float:
     return slow + fast
 
 
-def generate(kind: str, seconds: float = 30.0, fps: float = 4.0) -> list[Observation]:
+def generate(kind: str, seconds: float | None = None, fps: float = 4.0) -> list[Observation]:
     if kind not in KINDS:
         raise ValueError(f"unknown kind {kind!r}; choose from {', '.join(KINDS)}")
-    base = _upright() if kind == "good" else _slouched(_upright())
+    if seconds is None:
+        seconds = DEFAULT_SECONDS.get(kind, 30.0)
+    bases = {name: _base_for(name) for name in ("good", *_PRESETS)}
     frames = []
     for i in range(int(round(seconds * fps))):
         t = i / fps
-        if kind == "absent":
+        current = _kind_at(kind, t)
+        if current == "absent":
             points = np.full((N_KEYPOINTS, 3), np.nan, dtype=np.float32)
         else:
-            pts = np.array([base[name] for name in KEYPOINTS], dtype=np.float64)
+            pts = np.array([bases[current][name] for name in KEYPOINTS], dtype=np.float64)
             for k, name in enumerate(KEYPOINTS):
                 group = 1 if name.startswith("shoulder") else 0
                 pts[k, 0] += _jitter(t, group, 0)
