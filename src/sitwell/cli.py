@@ -12,7 +12,17 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from sitwell import __version__, doctor, models, synthetic
-from sitwell.config import ConfigError, default_config_path, load_config, to_toml
+from sitwell.breaks import BreakTimer
+from sitwell.config import (
+    BlinkConfig,
+    BreakConfig,
+    ConfigError,
+    default_config_path,
+    load_config,
+    to_toml,
+)
+from sitwell.events import Event, describe
+from sitwell.eyes import BlinkTracker, sampling_rate
 from sitwell.keypoints import Observation
 from sitwell.models import ModelError
 from sitwell.posture import (
@@ -20,7 +30,6 @@ from sitwell.posture import (
     PostureMonitor,
     baseline_path,
     calibrate,
-    describe,
     load_baseline,
     save_baseline,
 )
@@ -29,6 +38,7 @@ from sitwell.resources import ResourceMeter, ResourceReport, StageTimer
 from sitwell.sources import CameraError, CameraSource, ReplaySource
 
 HEARTBEAT_SECONDS = 5.0
+DEFAULT_FPS = 4.0
 
 
 class CliError(Exception):
@@ -60,7 +70,7 @@ def build_parser() -> argparse.ArgumentParser:
     live.add_argument(
         "--device", default="/dev/video0", help="camera device (default: %(default)s)"
     )
-    live.add_argument("--fps", type=float, default=4.0, help="frames per second (default: 4)")
+    live.add_argument("--fps", type=float, help="frames per second (default: 4; watch: 2)")
     live.add_argument("--seconds", type=float, help="stop after this long (default: until Ctrl-C)")
     live.add_argument("--no-pose", action="store_true", help="face landmarks only (cheaper)")
     live.add_argument(
@@ -87,7 +97,7 @@ def build_parser() -> argparse.ArgumentParser:
     synth.add_argument("kind", choices=synthetic.KINDS)
     synth.add_argument("output", type=Path)
     synth.add_argument("--seconds", type=float, help="length (default: 30, or 65 for the episode)")
-    synth.add_argument("--fps", type=float, default=4.0)
+    synth.add_argument("--fps", type=float, help="default: 4, or 12 for blinks")
     config_opt = argparse.ArgumentParser(add_help=False)
     config_opt.add_argument("--config", type=Path, help="settings file (TOML)")
     baseline_opt = argparse.ArgumentParser(add_help=False)
@@ -110,6 +120,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="watch your posture and print events as they are raised and cleared",
     )
     posture_cmd.add_argument("--replay", type=Path, help="use a recording instead of the camera")
+
+    watch_cmd = sub.add_parser(
+        "watch",
+        parents=[live, config_opt, baseline_opt],
+        help="posture, blink rate and 20-20-20 breaks together",
+    )
+    watch_cmd.add_argument("--replay", type=Path, help="use a recording instead of the camera")
+    watch_cmd.add_argument("--break-every", type=float, metavar="MINUTES", help="for testing")
+    watch_cmd.add_argument("--no-blink", action="store_true", help="skip the fast blink samples")
     return parser
 
 
@@ -135,7 +154,12 @@ def open_live_source(args: argparse.Namespace) -> CameraSource:
         models_dir, use_pose=not args.no_pose, pose_every=args.pose_every, timer=timer
     )
     source = CameraSource(
-        detector, device=args.device, fps=args.fps, size=(args.width, args.height), timer=timer
+        detector,
+        device=args.device,
+        fps=args.fps or DEFAULT_FPS,
+        size=(args.width, args.height),
+        timer=timer,
+        rate=getattr(args, "rate", None),
     )
     try:
         source.open()
@@ -237,7 +261,7 @@ def cmd_record(args: argparse.Namespace) -> int:
     meta = {
         "source": "camera",
         "device": args.device,
-        "fps": args.fps,
+        "fps": args.fps or DEFAULT_FPS,
         "created": datetime.now(UTC).isoformat(timespec="seconds"),
     }
     write_recording(args.output, collected, meta)
@@ -259,13 +283,21 @@ def cmd_replay(args: argparse.Namespace) -> int:
         tally.duration = obs.t
     print(f"file        {args.file}")
     _print_summary(tally)
+    blinks = BlinkTracker(BlinkConfig(), BreakConfig().turned_away)
+    for obs in recording.observations:
+        blinks.update(obs)
+    if blinks.watched_seconds:
+        print(f"blinks      {blinks.count} in {blinks.watched_seconds:.1f} s of fast frames")
+    else:
+        print("blinks      not countable (needs a recording at 7 fps or more)")
     print(f"digest      {observation_digest(recording.observations)}")
     return 0
 
 
 def cmd_synth(args: argparse.Namespace) -> int:
-    meta = {"source": "synthetic", "kind": args.kind, "fps": args.fps}
-    frames = synthetic.generate(args.kind, args.seconds, args.fps)
+    fps = args.fps or synthetic.DEFAULT_FPS.get(args.kind, DEFAULT_FPS)
+    meta = {"source": "synthetic", "kind": args.kind, "fps": fps}
+    frames = synthetic.generate(args.kind, args.seconds, fps)
     write_recording(args.output, frames, meta)
     print(f"wrote {args.output} ({len(frames)} frames)")
     return 0
@@ -313,19 +345,18 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_posture(args: argparse.Namespace) -> int:
-    config = load_config(args.config)
-    baseline = load_baseline(args.baseline or baseline_path())
-    monitor = PostureMonitor(baseline, config.posture)
-    print(monitor.limits_line(config.posture))
-    if baseline.neck_ratio is None:
-        print("note: no shoulders were visible at calibration, so slouch detection is off")
+def _monitor(
+    args: argparse.Namespace,
+    update: Callable[[Observation], list[Event]],
+    status: Callable[[float], str],
+) -> int:
+    """Feed observations to the monitors, print their events, then summarize the run."""
     replaying = args.replay is not None
     source = _replay_source(args.replay) if replaying else open_live_source(args)
     events = []
 
     def on_observation(obs: Observation) -> None:
-        for event in monitor.update(obs):
+        for event in update(obs):
             events.append(event)
             print(f"[{event.t:6.1f}s] {describe(event)}", flush=True)
 
@@ -336,7 +367,7 @@ def cmd_posture(args: argparse.Namespace) -> int:
             source,
             args.seconds,
             on_observation=on_observation,
-            heartbeat=lambda obs, _tally: monitor.status_line(obs.t),
+            heartbeat=lambda obs, _tally: status(obs.t),
         )
         report = None if replaying else meter.stop()
         timer = getattr(source, "timer", None)
@@ -347,10 +378,69 @@ def cmd_posture(args: argparse.Namespace) -> int:
     return 0
 
 
+def _load_posture(args: argparse.Namespace):
+    config = load_config(args.config)
+    baseline = load_baseline(args.baseline or baseline_path())
+    monitor = PostureMonitor(baseline, config.posture)
+    print(monitor.limits_line(config.posture))
+    if baseline.neck_ratio is None:
+        print("note: no shoulders were visible at calibration, so slouch detection is off")
+    return config, baseline, monitor
+
+
+def cmd_posture(args: argparse.Namespace) -> int:
+    _, _, monitor = _load_posture(args)
+    return _monitor(args, monitor.update, monitor.status_line)
+
+
+def cmd_watch(args: argparse.Namespace) -> int:
+    config, baseline, posture = _load_posture(args)
+    breaks_config = config.breaks
+    if args.break_every is not None:
+        breaks_config = replace(breaks_config, break_every_minutes=args.break_every)
+    breaks = BreakTimer(breaks_config)
+    blinks = None
+    args.fps = args.fps or config.watch.watch_fps
+    args.rate = None
+    if not args.no_blink:
+        blinks = BlinkTracker(config.blink, config.breaks.turned_away, baseline.eye_ratio)
+        args.rate = sampling_rate(args.fps, config.blink)
+        if baseline.eye_ratio is None:
+            print("note: run `sitwell calibrate` again for more accurate blink counting")
+        print(
+            f"blink       sampled for {config.blink.sample_seconds:g} s every "
+            f"{config.blink.sample_every_seconds:g} s | warn below "
+            f"{config.blink.low_blinks_per_minute:g} per minute"
+        )
+    print(
+        f"breaks      due after {breaks_config.break_every_minutes:g} min at the screen | "
+        f"look away {breaks_config.break_away_seconds:g} s to reset"
+    )
+
+    def update(obs: Observation) -> list[Event]:
+        events = posture.update(obs)
+        events.append(breaks.update(obs))
+        if blinks is not None:
+            events.append(blinks.update(obs))
+        return [event for event in events if event is not None]
+
+    def status(t: float) -> str:
+        if blinks is None:
+            blink = "off"
+        else:
+            blink = "measuring" if blinks.rate is None else f"{blinks.rate:.0f}/min"
+        minutes, seconds = divmod(int(breaks.remaining_seconds), 60)
+        rest = "DUE" if breaks.due else f"in {minutes}:{seconds:02d}"
+        return f"{posture.status_line(t)} | blinks {blink} | break {rest}"
+
+    return _monitor(args, update, status)
+
+
 HANDLERS = {
     "config": cmd_config,
     "calibrate": cmd_calibrate,
     "posture": cmd_posture,
+    "watch": cmd_watch,
     "doctor": cmd_doctor,
     "run": cmd_run,
     "record": cmd_record,

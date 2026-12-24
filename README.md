@@ -1,10 +1,11 @@
 # Sitwell
 
-A local posture companion for Linux laptops. It watches through your webcam and tells you when you
-have been slouching or sitting too close to the screen.
+A local posture and eye-strain companion for Linux laptops. It watches through your webcam and tells
+you when you have been slouching, sitting too close, blinking too little or working too long without
+looking away.
 
-**Current state:** alerts are printed in the terminal. Desktop notifications, pause/snooze controls,
-blink rate and 20-20-20 breaks are not built yet (see `docs/SPEC.md`).
+**Current state:** alerts are printed in the terminal. Desktop notifications and pause/snooze
+controls are not built yet (see `docs/SPEC.md`).
 
 ## Privacy
 Camera frames are processed in memory and never saved or sent anywhere. Sitwell stores only numbers:
@@ -24,11 +25,12 @@ Sitwell never downloads anything itself. `doctor` should report both models as `
 ## Daily use
 ```
 uv run sitwell calibrate    # sit the way you want to sit, hold still for 5 s
-uv run sitwell posture      # watch; stop with Ctrl-C
+uv run sitwell watch        # posture, blinks and breaks; stop with Ctrl-C
 ```
 Calibrate again whenever you move the camera, your chair or the screen. Calibration is refused if
 your face was not visible enough or you moved too much. Your shoulders must be in view: if they are
 not, slouch detection is switched off (tilt the screen or sit back, then calibrate again).
+`uv run sitwell posture` watches posture only.
 
 ## How alerts work
 | Alert | Raised when | Cleared when |
@@ -52,8 +54,32 @@ not, slouch detection is switched off (tilt the screen or sit back, then calibra
 - **Very close to the screen** (about 2x), your shoulders may be near the edge of the picture and the
   neck reading becomes rough.
 
+## Blinks
+A blink takes a fraction of a second, too quick for the normal 2 frames per second. So `watch` runs
+at 12 frames per second for **10 s in every minute** and estimates your rate from those samples.
+
+- The first figure appears after 25 s of sampling, about **3 minutes** after you start. Until then
+  the status line says `blinks measuring`.
+- The rate covers the last 5 minutes. You are warned below **8 blinks a minute** and the warning
+  clears at **11**. It is an estimate from short samples, not a medical measurement.
+- Frames with your head turned or your face out of view are skipped. Eyes closed for longer than
+  half a second (looking down, resting) do not count as a blink.
+- Calibrate with your eyes open normally: the baseline is what "open" means for you.
+
+## 20-20-20 breaks
+A break is `DUE` after **20 minutes at the screen**. To take it, look far away (about 6 m) for
+**20 s**.
+
+- Only time spent facing the screen counts. Turning your head or leaving pauses the timer.
+- **Looking away or leaving for 20 s restarts it**, whether or not a break was due. A glance back
+  shorter than 1.5 s does not spoil the break.
+- Sitwell judges this by your head, not your eyes: turn your head (or leave) so it knows you looked
+  away. **Closing your eyes while facing the screen does not count**, because the rule is about
+  looking far away.
+- A due break is announced once and stays `DUE` until you take it.
+
 ## Settings
-Put a `[posture]` section in `~/.config/sitwell/config.toml`. `uv run sitwell config` prints every
+Put settings in `~/.config/sitwell/config.toml`, under `[posture]`, `[blink]`, `[breaks]` or `[watch]`. `uv run sitwell config` prints every
 value with an explanation. For example, to be alerted after 10 s:
 ```toml
 [posture]
@@ -71,22 +97,38 @@ bad_seconds = 10
 | `smooth_seconds` | 1.5 | smoothing; larger ignores twitches more but reacts later |
 | `gap_seconds` | 3 | lost tracking longer than this starts over |
 | `calibration_seconds` | 5 | how long calibration takes |
+| `blink_fps` | 12 | `[blink]` frame rate during a sample |
+| `sample_seconds` | 10 | length of a sample |
+| `sample_every_seconds` | 60 | how often a sample is taken |
+| `closed_ratio` | 0.75 | eyes closed below this fraction of normal |
+| `open_ratio` | 0.85 | eyes open again above this fraction |
+| `max_blink_seconds` | 0.5 | longer closures are not blinks |
+| `blink_history_seconds` | 300 | time the rate covers |
+| `blink_min_seconds` | 25 | sampled time before the rate is judged |
+| `low_blinks_per_minute` | 8 | warn below this |
+| `ok_blinks_per_minute` | 11 | clear the warning at this |
+| `break_every_minutes` | 20 | `[breaks]` screen time before a break is due |
+| `break_away_seconds` | 20 | how long to look away |
+| `turned_away` | 0.2 | head turn that counts as looking away |
+| `watch_fps` | 2 | `[watch]` normal frame rate of `watch` |
 
 ## CPU and memory
 The report printed on exit shows CPU for the Sitwell process only, two ways: as a share of **one
 core** (what `top` shows) and of **all CPUs** (what a system-wide task manager shows). The budget is
 15% of one core and 400 MB of RAM.
 
-To trade accuracy for CPU: `--fps` (default 4), `--pose-every N` (the shoulder model runs on every
+`watch` runs slower (2 fps) than `posture` (4 fps) to pay for the blink samples. To trade accuracy
+for CPU: `--no-blink`, `--fps`, `--pose-every N` (the shoulder model runs on every
 Nth frame, default 4), `--width` and `--height`. `--no-pose` is cheapest but turns slouch detection
 off.
 
 ## Other commands
 | Command | What it does |
 |---|---|
+| `posture` | posture alerts only |
 | `run` | camera loop only, to check detection and measure CPU and RAM |
 | `record FILE` | save landmark numbers (not images); `recordings/` is ignored by git |
-| `replay FILE` | summarize a recording |
+| `replay FILE` | summarize a recording, including the blink count |
 | `posture --replay FILE` | run the detectors on a recording instead of the camera |
 | `synth KIND FILE` | make a synthetic recording for testing |
 

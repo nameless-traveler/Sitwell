@@ -66,6 +66,7 @@ class CameraSource:
         sleep: Callable[[float], None] = time.sleep,
         max_read_failures: int = 5,
         timer: StageTimer | None = None,
+        rate: Callable[[float], float] | None = None,
     ) -> None:
         if fps <= 0:
             raise ValueError("fps must be positive")
@@ -77,6 +78,7 @@ class CameraSource:
         self._sleep = sleep
         self._max_read_failures = max_read_failures
         self.timer = timer
+        self._rate = rate  # frames per second at time t, overriding fps
         self._cap: Any = None
         self._paused = False
         self._closed = False
@@ -121,12 +123,13 @@ class CameraSource:
 
     def __iter__(self) -> Iterator[Observation]:
         self.open()
-        interval = 1.0 / self._fps
         start = self._clock()
         next_deadline = start
         last_ts_ms = -1
         failures = 0
         while not self._closed:
+            fps = self._rate(self._clock() - start) if self._rate else self._fps
+            interval = 1.0 / fps
             if self._paused:
                 self._sleep(0.1)
                 continue

@@ -3,6 +3,7 @@ import pytest
 
 from sitwell import posture, synthetic
 from sitwell.config import PostureConfig
+from sitwell.events import describe
 from sitwell.keypoints import KEYPOINTS, N_FACE, Observation
 
 CFG = PostureConfig()
@@ -375,10 +376,10 @@ def test_status_line_and_event_descriptions_are_readable():
     line = monitor.status_line(30.0)
     assert "neck 6" in line and "ALERT" in line
     slouch = raised(events, "slouch")[0]
-    assert posture.describe(slouch).startswith("RAISED  slouch")
-    assert "of baseline" in posture.describe(slouch)
+    assert describe(slouch).startswith("RAISED  slouch")
+    assert "of baseline" in describe(slouch)
     lost = posture.Event("slouch", 9.0, False, None)
-    assert "tracking lost" in posture.describe(lost)
+    assert "tracking lost" in describe(lost)
 
 
 def test_an_event_carries_the_reading_of_the_exact_frame_that_raised_it():
@@ -392,12 +393,22 @@ def test_an_event_carries_the_reading_of_the_exact_frame_that_raised_it():
 
 def test_alerts_and_status_show_both_the_current_reading_and_the_average():
     event = posture.Event("slouch", 1.0, True, 0.69, 0.48)
-    assert "neck now 48%, average 69% of baseline" in posture.describe(event)
+    assert "neck now 48%, average 69% of baseline" in describe(event)
     close = posture.Event("too_close", 1.0, True, 1.68, 1.91)
-    assert "face now 1.91x, average 1.68x" in posture.describe(close)
+    assert "face now 1.91x, average 1.68x" in describe(close)
     monitor = posture.PostureMonitor(good_baseline(), CFG)
     for obs in synthetic.generate("slouch", 2):
         monitor.update(obs)
     assert "(avg " in monitor.status_line(2.0)
     limits = monitor.limits_line(CFG)
     assert "85% of baseline" in limits and "1.20x" in limits and "20 s" in limits
+
+
+def test_calibration_remembers_how_open_your_eyes_are(tmp_path):
+    baseline = good_baseline()
+    assert baseline.eye_ratio == pytest.approx(0.30, abs=0.01)
+    path = tmp_path / "b.json"
+    posture.save_baseline(path, baseline)
+    old = path.read_text().replace('"eye_ratio"', '"unused"')  # a baseline made before S3
+    path.write_text(old)
+    assert posture.load_baseline(path).eye_ratio is None

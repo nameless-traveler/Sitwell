@@ -86,3 +86,26 @@ def test_printed_settings_explain_each_value():
     text = to_toml(Config())
     assert text.startswith("[posture]")
     assert "# how long bad posture must last" in text
+
+
+def test_the_other_sections_load_too(tmp_path):
+    path = write(tmp_path, "[blink]\nblink_fps = 10\n[breaks]\nbreak_every_minutes = 30\n")
+    config = load_config(path)
+    assert config.blink.blink_fps == 10.0
+    assert config.breaks.break_every_minutes == 30.0
+    assert config.watch.watch_fps == 2.0
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "[blink]\nclosed_ratio = 0.9\n",
+        "[blink]\nsample_seconds = 90\n",
+        "[blink]\nlow_blinks_per_minute = 20\n",
+        "[blink]\nblink_min_seconds = 100\n",
+        "[watch]\nwatch_fps = 0\n",
+    ],
+)
+def test_impossible_blink_and_watch_settings_are_rejected(tmp_path, text):
+    with pytest.raises(ConfigError):
+        load_config(write(tmp_path, text))

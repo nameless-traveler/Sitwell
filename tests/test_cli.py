@@ -114,12 +114,20 @@ def test_no_pose_only_needs_the_face_model(monkeypatch, capsys, tmp_path):
 
 
 def test_synthetic_kinds_are_all_offered():
-    assert set(synthetic.KINDS) == {"good", "slouch", "absent", "lean_in", "hunch", "episode"}
+    assert set(synthetic.KINDS) == {
+        "good",
+        "slouch",
+        "absent",
+        "lean_in",
+        "hunch",
+        "episode",
+        "blinks",
+    }
 
 
 def test_new_live_options_have_sensible_defaults():
     args = cli.build_parser().parse_args(["run"])
-    assert (args.pose_every, args.width, args.height, args.fps) == (4, 640, 480, 4.0)
+    assert (args.pose_every, args.width, args.height, args.fps) == (4, 640, 480, None)
     args = cli.build_parser().parse_args(
         ["run", "--pose-every", "4", "--width", "320", "--height", "240"]
     )
@@ -315,3 +323,66 @@ def test_posture_warns_when_the_baseline_has_no_shoulders(capsys, tmp_path):
         == 0
     )
     assert "slouch detection is off" in capsys.readouterr().out
+
+
+# --- watch and blink counting ---------------------------------------------------------------
+
+
+def test_replay_counts_blinks_in_a_fast_recording(capsys, tmp_path):
+    path = tmp_path / "blinks.jsonl"
+    assert main(["synth", "blinks", str(path)]) == 0
+    assert main(["replay", str(path)]) == 0
+    assert "blinks      10 in" in capsys.readouterr().out
+
+
+def test_replay_says_when_a_recording_is_too_slow_for_blinks(capsys):
+    main(["replay", str(FIXTURES / "good.jsonl")])
+    assert "not countable" in capsys.readouterr().out
+
+
+def test_watch_reports_posture_and_breaks(capsys, tmp_path):
+    baseline = calibrated(tmp_path)
+    capsys.readouterr()
+    code = main(
+        [
+            "watch",
+            "--baseline",
+            str(baseline),
+            "--break-every",
+            "0.5",
+            "--replay",
+            str(FIXTURES / "episode.jsonl"),
+        ]
+    )
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "RAISED  slouch" in out
+    assert "DUE     break" in out
+    assert "blinks measuring" in out and "break DUE" in out
+
+
+def test_watch_without_blink_samples(monkeypatch, capsys, tmp_path):
+    baseline = calibrated(tmp_path)
+    seen = {}
+
+    def fake_source(args):
+        seen["fps"], seen["rate"] = args.fps, args.rate
+        return ReplaySource(FIXTURES / "good.jsonl")
+
+    monkeypatch.setattr(cli, "open_live_source", fake_source)
+    assert main(["watch", "--baseline", str(baseline), "--no-blink"]) == 0
+    assert seen == {"fps": 2.0, "rate": None}
+    assert "blinks off" in capsys.readouterr().out
+
+
+def test_watch_samples_fast_in_bursts(monkeypatch, tmp_path):
+    baseline = calibrated(tmp_path)
+    seen = {}
+
+    def fake_source(args):
+        seen["rate"] = args.rate
+        return ReplaySource(FIXTURES / "good.jsonl")
+
+    monkeypatch.setattr(cli, "open_live_source", fake_source)
+    assert main(["watch", "--baseline", str(baseline)]) == 0
+    assert seen["rate"](0.0) == 2.0 and seen["rate"](55.0) == 12.0

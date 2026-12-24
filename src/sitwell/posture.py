@@ -23,6 +23,8 @@ import numpy as np
 
 from sitwell import paths
 from sitwell.config import PostureConfig
+from sitwell.events import Event
+from sitwell.eyes import eye_ratio
 from sitwell.keypoints import Observation
 
 MIN_FRAMES = 8  # a calibration needs at least this many usable frames
@@ -72,6 +74,7 @@ class Baseline:
     frames_used: int = 0
     frames_total: int = 0
     created: str = ""
+    eye_ratio: float | None = None  # how open your eyes usually are
 
 
 def _relative_spread(values: list[float]) -> float:
@@ -82,6 +85,7 @@ def _relative_spread(values: list[float]) -> float:
 def calibrate(observations: Iterable[Observation], config: PostureConfig) -> Baseline:
     """Build a baseline from the first `calibration_seconds` of observations."""
     measures: list[Measure] = []
+    openness: list[float] = []
     start = None
     for obs in observations:
         if start is None:
@@ -89,6 +93,9 @@ def calibrate(observations: Iterable[Observation], config: PostureConfig) -> Bas
         if obs.t - start > config.calibration_seconds:
             break
         measures.append(measure(obs))
+        ratio = eye_ratio(obs)
+        if ratio is not None:
+            openness.append(ratio)
     total = len(measures)
     if total == 0:
         raise CalibrationError("no frames were received")
@@ -114,6 +121,7 @@ def calibrate(observations: Iterable[Observation], config: PostureConfig) -> Bas
         neck_ratio=neck,
         frames_used=len(seen),
         frames_total=total,
+        eye_ratio=statistics.median(openness) if len(openness) >= MIN_FRAMES else None,
     )
 
 
@@ -146,6 +154,7 @@ def load_baseline(path: Path) -> Baseline:
             frames_used=int(data.get("frames_used", 0)),
             frames_total=int(data.get("frames_total", 0)),
             created=str(data.get("created", "")),
+            eye_ratio=None if data.get("eye_ratio") is None else float(data["eye_ratio"]),
         )
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise CalibrationError(
@@ -154,17 +163,6 @@ def load_baseline(path: Path) -> Baseline:
 
 
 # --- detectors ----------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class Event:
-    """A detector changed state: `active` True when raised, False when cleared."""
-
-    detector: str
-    t: float
-    active: bool
-    value: float | None  # the smoothed measurement at that moment (None if tracking was lost)
-    raw: float | None = None  # the reading of that exact frame, without smoothing
 
 
 class Detector:
@@ -294,14 +292,3 @@ class PostureMonitor:
             f"[{t:6.1f}s] neck {neck} | face {face} | "
             f"slouch {slouch_state} | too_close {close_state}"
         )
-
-
-def describe(event: Event) -> str:
-    verb = "RAISED " if event.active else "CLEARED"
-    if event.value is None or event.raw is None:
-        detail = "tracking lost"
-    elif event.detector == "slouch":
-        detail = f"neck now {event.raw * 100:.0f}%, average {event.value * 100:.0f}% of baseline"
-    else:
-        detail = f"face now {event.raw:.2f}x, average {event.value:.2f}x baseline size"
-    return f"{verb} {event.detector:<9} ({detail})"
