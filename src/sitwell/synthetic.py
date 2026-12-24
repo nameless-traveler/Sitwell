@@ -10,9 +10,12 @@ from sitwell.keypoints import KEYPOINTS, N_KEYPOINTS, Observation
 
 # good: upright. slouch: head forward, down and closer, shoulders up. lean_in: only closer to the
 # screen. hunch: only head down and shoulders up. absent: nobody there. episode: a timeline.
-KINDS = ("good", "slouch", "absent", "lean_in", "hunch", "episode")
+KINDS = ("good", "slouch", "absent", "lean_in", "hunch", "episode", "blinks")
 FIXTURE_KINDS = ("good", "slouch", "absent", "episode")  # the ones committed under tests/fixtures
 DEFAULT_SECONDS = {"episode": 65.0}  # every other kind defaults to 30 s
+DEFAULT_FPS = {"blinks": 12.0}  # every other kind defaults to 4 fps
+BLINK_TIMES = tuple(1.5 + 3.0 * i for i in range(10))  # the 10 blinks of the "blinks" kind
+_BLINK_SECONDS = 0.17
 
 # The episode: a 2 s glitch early on (must raise nothing), then a sustained slouch, then recovery.
 _EPISODE = (("good", 10.0), ("slouch", 2.0), ("good", 8.0), ("slouch", 30.0), ("good", 15.0))
@@ -111,21 +114,30 @@ def _jitter(t: float, group: int, axis: int) -> float:
     return slow + fast
 
 
-def generate(kind: str, seconds: float | None = None, fps: float = 4.0) -> list[Observation]:
+def generate(
+    kind: str, seconds: float | None = None, fps: float | None = None
+) -> list[Observation]:
     if kind not in KINDS:
         raise ValueError(f"unknown kind {kind!r}; choose from {', '.join(KINDS)}")
     if seconds is None:
         seconds = DEFAULT_SECONDS.get(kind, 30.0)
+    if fps is None:
+        fps = DEFAULT_FPS.get(kind, 4.0)
     bases = {name: _base_for(name) for name in ("good", *_PRESETS)}
     frames = []
     for i in range(int(round(seconds * fps))):
         t = i / fps
         current = _kind_at(kind, t)
+        closed = current == "blinks" and any(0 <= t - b < _BLINK_SECONDS for b in BLINK_TIMES)
+        if current == "blinks":
+            current = "good"
         if current == "absent":
             points = np.full((N_KEYPOINTS, 3), np.nan, dtype=np.float32)
         else:
             pts = np.array([bases[current][name] for name in KEYPOINTS], dtype=np.float64)
             for k, name in enumerate(KEYPOINTS):
+                if closed and name.startswith("eye_"):
+                    pts[k, 1] = 0.390 + (pts[k, 1] - 0.390) * 0.1  # lids meet
                 group = 1 if name.startswith("shoulder") else 0
                 pts[k, 0] += _jitter(t, group, 0)
                 pts[k, 1] += _jitter(t, group, 1)

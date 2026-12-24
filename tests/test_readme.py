@@ -4,7 +4,7 @@ from dataclasses import fields
 from pathlib import Path
 
 from sitwell import models
-from sitwell.config import PostureConfig
+from sitwell.config import SECTIONS
 
 README = (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8")
 
@@ -15,8 +15,9 @@ def test_settings_table_matches_the_defaults_in_the_code():
         cells = [cell.strip() for cell in line.split("|")]
         if len(cells) >= 4 and cells[1].startswith("`"):
             rows[cells[1].strip("`")] = cells[2]
-    for item in fields(PostureConfig):
-        assert float(rows[item.name]) == getattr(PostureConfig(), item.name), item.name
+    for cls in SECTIONS.values():
+        for item in fields(cls):
+            assert float(rows[item.name]) == getattr(cls(), item.name), item.name
 
 
 def test_download_links_match_the_pinned_models():

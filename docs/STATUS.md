@@ -1,12 +1,12 @@
 # STATUS
-Current slice: S2 (committed on branch s2-posture, waiting for CI) | Check command: ./scripts/check.sh | CI: S0, S1 green; S2 pending (user reports)
+Current slice: S3 (committed on branch s3-eyes, waiting for CI) | Check command: ./scripts/check.sh | CI: S0, S1, S2 green; S3 pending (user reports)
 Python / MediaPipe: 3.13.5 / 1.2.3 | Desktop (X11/Wayland): X11 (XFCE)
 
 ## Stages (definitions and DoD in SPEC.md)
 - [x] S0 Bootstrap (merged, CI green)
 - [x] S1 Capture and landmarks (merged, CI green)
-- [ ] S2 Calibration and posture detectors (local check green, confirmed live by user; CI pending)
-- [ ] S3 Blink, presence, breaks
+- [x] S2 Calibration and posture detectors (merged, CI green)
+- [ ] S3 Blink, presence, breaks (local check green, 192 tests; confirmed live by user; CI pending)
 - [ ] S4 Nudges and control
 - [ ] S5 Summary and packaging
 - [ ] Final acceptance (user runs the live checks in SPEC)
@@ -16,7 +16,8 @@ Python / MediaPipe: 3.13.5 / 1.2.3 | Desktop (X11/Wayland): X11 (XFCE)
 |------|-------|---------|----------|-------|
 | 2026-12-19 | S0 | n/a | n/a | no live app yet |
 | 2026-12-20 | S1 | 13.3% of one core (1.7% of all 8 CPUs) | 286 MB | 228.8 s, 4 fps, default settings (pose every 4th frame, 640x480); face found 69%, pose 94% |
-| 2026-12-23 | S2 | 13.4%% of one core | 287MB MB | live `posture` run; alerts confirmed by user |
+| 2026-12-23 | S2 | 13.4% of one core | 287 MB | live `posture` run; alerts confirmed by user |
+| 2026-12-24 | S3 | 12.6% of one core (1.6% of all 8 CPUs) | 284 MB | 300 s `watch`, 3.6 fps average, break every 1 min for testing; face 80%, pose 100% |
 
 ## Decisions (one line each)
 - Env: uv with a committed lockfile, hatchling build, ruff + pytest. Python 3.13 pinned in `.python-version`.
@@ -36,6 +37,12 @@ Python / MediaPipe: 3.13.5 / 1.2.3 | Desktop (X11/Wayland): X11 (XFCE)
 - Alerts and status lines show both this frame's reading and the average (user found the average alone misleading).
 - Thresholds live in `config.toml`; baseline is local JSON. README documents the behaviour, and tests keep its defaults and model links matching the code.
 
+- Blinks are sampled, not watched all the time: `watch` runs at 2 fps with 10 s at 12 fps in every minute. Rate covers 5 min; warn below 8/min, clear at 11; first figure after about 3 min.
+- Break: due after 20 min facing the screen; looking away (head turned or gone) for 20 s restarts it. Closed eyes while facing the screen do not count (user agrees).
+- Calibration now stores the usual eye opening; older baselines still load.
+- Blink count: 10 of 10 on the synthetic fixture in tests; a real-eye count has not been reported yet.
+
 ## Open questions for the user (batched, with recommended default)
+- Real-eye blink count: record 15 s with 10 deliberate blinks and compare with `replay` (pass: 9 to 11).
 
 ## Tools (skills and scripts created, one line each)

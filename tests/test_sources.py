@@ -176,3 +176,10 @@ def test_camera_reads_are_reported_to_the_timer():
     list(itertools.islice(source, 3))
     assert source.timer is timer
     assert timer.breakdown_ms(frames=3, total_cpu_seconds=30)["capture"] == pytest.approx(2000.0)
+
+
+def test_the_frame_rate_can_change_over_time():
+    clock = FakeClock()
+    source, _ = make_source(clock, [FakeCapture()], rate=lambda t: 2.0 if t < 1.0 else 10.0)
+    frames = list(itertools.islice(source, 6))
+    assert [f.t for f in frames] == pytest.approx([0.0, 0.5, 1.0, 1.5, 1.6, 1.7])
