@@ -82,6 +82,8 @@ class CameraSource:
         self._cap: Any = None
         self._paused = False
         self._closed = False
+        self._start: float | None = None
+        self._last_ts_ms = -1
 
     def open(self) -> None:
         if self._cap is not None:
@@ -114,6 +116,33 @@ class CameraSource:
             self._cap.release()
             self._cap = None
 
+    def release(self) -> None:
+        """Turn the camera off; the next open() or grab() turns it on again."""
+        self._release_capture()
+
+    def warm_up(self, frames: int) -> None:
+        """Read and drop a few frames so a freshly opened camera can set its exposure."""
+        self.open()
+        for _ in range(frames):
+            self._cap.read()
+
+    def grab(self) -> Observation | None:
+        """Read and analyze one frame now; None if the camera gave nothing."""
+        self.open()
+        if self._start is None:
+            self._start = self._clock()
+        capture_stage = self.timer.stage("capture") if self.timer else nullcontext()
+        with capture_stage:
+            ok, frame = self._cap.read()
+        if not ok:
+            return None
+        now = self._clock()
+        ts_ms = max(
+            int((now - self._start) * 1000), self._last_ts_ms + 1
+        )  # MediaPipe needs increasing
+        self._last_ts_ms = ts_ms
+        return Observation(now - self._start, self._detector.detect(frame, ts_ms))
+
     def __enter__(self) -> CameraSource:
         self.open()
         return self
@@ -123,12 +152,12 @@ class CameraSource:
 
     def __iter__(self) -> Iterator[Observation]:
         self.open()
-        start = self._clock()
-        next_deadline = start
-        last_ts_ms = -1
+        if self._start is None:
+            self._start = self._clock()
+        next_deadline = self._start
         failures = 0
         while not self._closed:
-            fps = self._rate(self._clock() - start) if self._rate else self._fps
+            fps = self._rate(self._clock() - self._start) if self._rate else self._fps
             interval = 1.0 / fps
             if self._paused:
                 self._sleep(0.1)
@@ -136,19 +165,14 @@ class CameraSource:
             wait = next_deadline - self._clock()
             if wait > 0:
                 self._sleep(wait)
-            capture_stage = self.timer.stage("capture") if self.timer else nullcontext()
-            with capture_stage:
-                ok, frame = self._cap.read()
-            if not ok:
+            obs = self.grab()
+            if obs is None:
                 failures += 1
                 if failures >= self._max_read_failures:
                     raise CameraError(f"Camera {self._device} stopped delivering frames.")
                 self._sleep(interval)
                 continue
             failures = 0
-            now = self._clock()
-            ts_ms = max(int((now - start) * 1000), last_ts_ms + 1)  # MediaPipe needs increasing
-            last_ts_ms = ts_ms
-            yield Observation(now - start, self._detector.detect(frame, ts_ms))
+            yield obs
             # If processing ran long, carry on from now instead of bursting to catch up.
             next_deadline = max(next_deadline + interval, self._clock())

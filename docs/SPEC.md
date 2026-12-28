@@ -6,7 +6,7 @@ Run quietly in the background, watch through the webcam, and gently nudge the us
 ## Hard rules (never violated)
 - **Privacy.** Frames are processed in memory only: never written to disk, never sent over a network, no telemetry. Only numbers (scores, counts, timestamps) and landmark sequences are stored. Real recordings stay local (`recordings/` is gitignored); only synthetic fixtures are committed, because the repo is public.
 - **Budget** (dev laptop, 5-minute active run, camera on, numbers reported by the user): average CPU ≤ 15% (100% = one core; the run report also shows the share of all CPUs), peak RSS ≤ 400 MB. Away or paused: ≤ 2% CPU and camera released. If a target proves infeasible, measure and propose a new one; don't quietly miss it.
-- **No nagging.** Nudges are rate-limited with cooldowns (same kind at most once per 10 min by default, configurable).
+- **No nagging.** Nudges are rate-limited with cooldowns (same kind at most once per 10 min by default, configurable). Posture is the exception: it is one notification that stays while the problem lasts and closes when fixed, after the usual 20 s confirmation.
 - **One config file** with sane defaults; all thresholds live there.
 
 ## Required capabilities (outcomes, not design)

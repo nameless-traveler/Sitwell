@@ -86,11 +86,24 @@ class WatchConfig:
 
 
 @dataclass(frozen=True)
+class NudgeConfig:
+    cooldown_minutes: float = 10.0
+    max_nudges_per_hour: float = 8.0
+    snooze_minutes: float = 5.0
+    away_after_seconds: float = 60.0
+    away_check_seconds: float = 10.0
+
+    def __post_init__(self) -> None:
+        _require_positive("nudge", self)
+
+
+@dataclass(frozen=True)
 class Config:
     posture: PostureConfig = field(default_factory=PostureConfig)
     blink: BlinkConfig = field(default_factory=BlinkConfig)
     breaks: BreakConfig = field(default_factory=BreakConfig)
     watch: WatchConfig = field(default_factory=WatchConfig)
+    nudge: NudgeConfig = field(default_factory=NudgeConfig)
 
 
 SECTIONS = {
@@ -98,6 +111,7 @@ SECTIONS = {
     "blink": BlinkConfig,
     "breaks": BreakConfig,
     "watch": WatchConfig,
+    "nudge": NudgeConfig,
 }
 
 
@@ -125,6 +139,11 @@ _DESCRIPTIONS = {
     "break_away_seconds": "how long you must look away or be gone for it to count",
     "turned_away": "head turn beyond this counts as looking away (0 is facing the camera)",
     "watch_fps": "normal frame rate of `watch` between blink samples",
+    "cooldown_minutes": "the same kind of notification at most once in this time",
+    "max_nudges_per_hour": "never more notifications than this in any hour",
+    "snooze_minutes": "length of a snooze when none is given",
+    "away_after_seconds": "nobody seen for this long: release the camera",
+    "away_check_seconds": "while away, look again this often",
 }
 
 

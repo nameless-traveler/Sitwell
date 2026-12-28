@@ -4,8 +4,8 @@ A local posture and eye-strain companion for Linux laptops. It watches through y
 you when you have been slouching, sitting too close, blinking too little or working too long without
 looking away.
 
-**Current state:** alerts are printed in the terminal. Desktop notifications and pause/snooze
-controls are not built yet (see `docs/SPEC.md`).
+**Current state:** runs in the background with desktop notifications and controls. Daily summaries
+and autostart are not built yet (see `docs/SPEC.md`).
 
 ## Privacy
 Camera frames are processed in memory and never saved or sent anywhere. Sitwell stores only numbers:
@@ -32,6 +32,48 @@ your face was not visible enough or you moved too much. Your shoulders must be i
 not, slouch detection is switched off (tilt the screen or sit back, then calibrate again).
 `uv run sitwell posture` watches posture only.
 
+## Running it in the background
+```
+uv run sitwell install-launchers    # once; `--remove` takes them away
+```
+Then start **Sitwell: Start** from the applications menu. No terminal is needed. You need to have
+run `calibrate` first.
+
+| Control | What it does |
+|---|---|
+| Pause | stops watching and turns the camera off |
+| Resume | starts watching again, and ends a snooze |
+| Snooze | keeps watching, but no notifications for 5 minutes |
+| Status | shows whether it is watching, away or paused, and its CPU and RAM |
+| Quit | stops the app and shows its CPU and RAM by state (watching, away, paused) |
+
+Each control is a menu entry and a command (`sitwell pause`, `sitwell snooze 10`, and so on). The
+notifications also have **Snooze** and **Pause** buttons. For one-click access, add the menu entries
+to an XFCE panel launcher, or give the commands keyboard shortcuts.
+
+**What you will see**
+- **Posture (slouch, too close):** one notification that **stays on screen while the problem
+  lasts**. About 5 s after you fix it, it changes to "Posture looks good" and goes away. If it is
+  still there, you are still in that posture. It is not limited by the cooldown or the hourly cap.
+- If you click it away, it comes back after 10 minutes if nothing has changed. **Sitwell: Status**
+  tells you your posture at any moment.
+- **Blink and break reminders** disappear on their own. Each kind comes at most once every **10
+  minutes**, and never more than **8 an hour** in total.
+- Nothing is shown while you are away, paused or snoozed. A snooze ends with the posture
+  notification coming straight back if you still need it.
+
+**When you step away:** after **60 s** with nobody in view the camera is released. Sitwell then
+looks again every **10 s**, so **the camera light blinks briefly** until you are back. "Nobody in
+view" means neither your face nor your shoulders are seen, so turning your head does not count.
+Until then it keeps its normal rate (2 frames per second, with the blink samples). Only the
+background app does this; `watch` and `posture` keep the camera on.
+
+**Video calls:** another app may not be able to use the camera while Sitwell has it. Pause Sitwell
+first. If the camera is already taken, Sitwell says so once and tries again every 30 s.
+
+Pausing forgets the current posture and blink history. A pause longer than 20 s also restarts the
+break count. The log (events and mode changes, no images) is `~/.local/state/sitwell/sitwell.log`.
+
 ## How alerts work
 | Alert | Raised when | Cleared when |
 |---|---|---|
@@ -45,6 +87,12 @@ not, slouch detection is switched off (tilt the screen or sit back, then calibra
 - **There is no cooldown yet.** After an alert clears, another 20 s of bad posture raises a new one.
 - **The number on a `RAISED` line is not the limit.** It is your reading when the 20 s ran out. You
   may be far past the limit by then.
+- **How the average works.** It is not an average over your whole session. It is a running value
+  that leans on the last few seconds: a change shows about two thirds after 1.5 s
+  (`smooth_seconds`) and almost fully after 5 s. It is compared with your baseline, which is the
+  typical (median) reading from calibration.
+- **Time out of view is not counted.** After 3 s without you the average is thrown away. When you
+  return it starts again from your first new reading, however long you were gone.
 - **`now` and `average`:** `neck now 48%, average 69%` means this frame read 48% while the smoothed
   value, which makes the decision, was 69%. Smoothing lags a sudden change by a second or two. The
   status line shows the same pair as `48% (avg 69%)`.
@@ -79,7 +127,7 @@ A break is `DUE` after **20 minutes at the screen**. To take it, look far away (
 - A due break is announced once and stays `DUE` until you take it.
 
 ## Settings
-Put settings in `~/.config/sitwell/config.toml`, under `[posture]`, `[blink]`, `[breaks]` or `[watch]`. `uv run sitwell config` prints every
+Put settings in `~/.config/sitwell/config.toml`, under `[posture]`, `[blink]`, `[breaks]`, `[watch]` or `[nudge]`. `uv run sitwell config` prints every
 value with an explanation. For example, to be alerted after 10 s:
 ```toml
 [posture]
@@ -111,6 +159,11 @@ bad_seconds = 10
 | `break_away_seconds` | 20 | how long to look away |
 | `turned_away` | 0.2 | head turn that counts as looking away |
 | `watch_fps` | 2 | `[watch]` normal frame rate of `watch` |
+| `cooldown_minutes` | 10 | `[nudge]` gap between blink or break reminders; reshows a dismissed posture one |
+| `max_nudges_per_hour` | 8 | most blink and break reminders in an hour |
+| `snooze_minutes` | 5 | length of a snooze |
+| `away_after_seconds` | 60 | release the camera after this long with nobody there |
+| `away_check_seconds` | 10 | how often to look again while away |
 
 ## CPU and memory
 The report printed on exit shows CPU for the Sitwell process only, two ways: as a share of **one
@@ -125,6 +178,7 @@ off.
 ## Other commands
 | Command | What it does |
 |---|---|
+| `daemon` | the background app, in the foreground of your terminal |
 | `posture` | posture alerts only |
 | `run` | camera loop only, to check detection and measure CPU and RAM |
 | `record FILE` | save landmark numbers (not images); `recordings/` is ignored by git |

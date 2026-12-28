@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import signal
 import sys
+import threading
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from sitwell import __version__, doctor, models, synthetic
-from sitwell.breaks import BreakTimer
+from sitwell import __version__, desktop, doctor, models, paths, synthetic
 from sitwell.config import (
     BlinkConfig,
     BreakConfig,
@@ -21,10 +23,14 @@ from sitwell.config import (
     load_config,
     to_toml,
 )
+from sitwell.control import AlreadyRunning, ControlServer, NotRunning, send_command
+from sitwell.daemon import Daemon, Requests
 from sitwell.events import Event, describe
 from sitwell.eyes import BlinkTracker, sampling_rate
 from sitwell.keypoints import Observation
 from sitwell.models import ModelError
+from sitwell.notify import DesktopNotifier
+from sitwell.nudger import Nudger
 from sitwell.posture import (
     CalibrationError,
     PostureMonitor,
@@ -36,6 +42,7 @@ from sitwell.posture import (
 from sitwell.recording import observation_digest, read_recording, write_recording
 from sitwell.resources import ResourceMeter, ResourceReport, StageTimer
 from sitwell.sources import CameraError, CameraSource, ReplaySource
+from sitwell.watcher import Watcher
 
 HEARTBEAT_SECONDS = 5.0
 DEFAULT_FPS = 4.0
@@ -129,6 +136,31 @@ def build_parser() -> argparse.ArgumentParser:
     watch_cmd.add_argument("--replay", type=Path, help="use a recording instead of the camera")
     watch_cmd.add_argument("--break-every", type=float, metavar="MINUTES", help="for testing")
     watch_cmd.add_argument("--no-blink", action="store_true", help="skip the fast blink samples")
+
+    daemon_cmd = sub.add_parser(
+        "daemon",
+        parents=[live, config_opt, baseline_opt],
+        help="run in the background with desktop notifications and controls",
+    )
+    daemon_cmd.add_argument("--break-every", type=float, metavar="MINUTES", help="for testing")
+    daemon_cmd.add_argument("--no-blink", action="store_true", help="skip the fast blink samples")
+
+    notify_opt = argparse.ArgumentParser(add_help=False)
+    notify_opt.add_argument("--notify", action="store_true", help="also show the answer on screen")
+    for name, help_text in (
+        ("pause", "stop watching and turn the camera off"),
+        ("resume", "start watching again, and end any snooze"),
+        ("quit", "stop the background app"),
+        ("status", "what the background app is doing, and what it costs"),
+    ):
+        sub.add_parser(name, parents=[notify_opt], help=help_text)
+    snooze_cmd = sub.add_parser(
+        "snooze", parents=[notify_opt], help="keep watching but show no notifications for a while"
+    )
+    snooze_cmd.add_argument("minutes", nargs="?", type=float)
+
+    launchers = sub.add_parser("install-launchers", help="add Sitwell to the applications menu")
+    launchers.add_argument("--remove", action="store_true", help="take the menu entries away")
     return parser
 
 
@@ -393,17 +425,17 @@ def cmd_posture(args: argparse.Namespace) -> int:
     return _monitor(args, monitor.update, monitor.status_line)
 
 
-def cmd_watch(args: argparse.Namespace) -> int:
-    config, baseline, posture = _load_posture(args)
-    breaks_config = config.breaks
-    if args.break_every is not None:
-        breaks_config = replace(breaks_config, break_every_minutes=args.break_every)
-    breaks = BreakTimer(breaks_config)
-    blinks = None
+def _with_break_every(config, minutes: float | None):
+    if minutes is None:
+        return config
+    return replace(config, breaks=replace(config.breaks, break_every_minutes=minutes))
+
+
+def _plan_sampling(args: argparse.Namespace, config, baseline) -> None:
+    """Choose the frame rate, with fast bursts for blinks, and say what will happen."""
     args.fps = args.fps or config.watch.watch_fps
     args.rate = None
     if not args.no_blink:
-        blinks = BlinkTracker(config.blink, config.breaks.turned_away, baseline.eye_ratio)
         args.rate = sampling_rate(args.fps, config.blink)
         if baseline.eye_ratio is None:
             print("note: run `sitwell calibrate` again for more accurate blink counting")
@@ -413,27 +445,119 @@ def cmd_watch(args: argparse.Namespace) -> int:
             f"{config.blink.low_blinks_per_minute:g} per minute"
         )
     print(
-        f"breaks      due after {breaks_config.break_every_minutes:g} min at the screen | "
-        f"look away {breaks_config.break_away_seconds:g} s to reset"
+        f"breaks      due after {config.breaks.break_every_minutes:g} min at the screen | "
+        f"look away {config.breaks.break_away_seconds:g} s to reset"
     )
 
-    def update(obs: Observation) -> list[Event]:
-        events = posture.update(obs)
-        events.append(breaks.update(obs))
-        if blinks is not None:
-            events.append(blinks.update(obs))
-        return [event for event in events if event is not None]
 
-    def status(t: float) -> str:
-        if blinks is None:
-            blink = "off"
-        else:
-            blink = "measuring" if blinks.rate is None else f"{blinks.rate:.0f}/min"
-        minutes, seconds = divmod(int(breaks.remaining_seconds), 60)
-        rest = "DUE" if breaks.due else f"in {minutes}:{seconds:02d}"
-        return f"{posture.status_line(t)} | blinks {blink} | break {rest}"
+def cmd_watch(args: argparse.Namespace) -> int:
+    config, baseline, _ = _load_posture(args)
+    config = _with_break_every(config, args.break_every)
+    watcher = Watcher(baseline, config, blink=not args.no_blink)
+    _plan_sampling(args, config, baseline)
+    return _monitor(args, watcher.update, watcher.status)
 
-    return _monitor(args, update, status)
+
+def _setup_logging() -> Path:
+    path = paths.state_dir() / "sitwell.log"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    formatter = logging.Formatter("%(asctime)s %(message)s")
+    handlers = [RotatingFileHandler(path, maxBytes=200_000, backupCount=1), logging.StreamHandler()]
+    for handler in handlers:
+        handler.setFormatter(formatter)
+    log = logging.getLogger("sitwell")
+    log.setLevel(logging.INFO)
+    for old in log.handlers:
+        old.close()
+    log.handlers = handlers
+    return path
+
+
+def cmd_daemon(args: argparse.Namespace) -> int:
+    log_path = _setup_logging()
+    log = logging.getLogger("sitwell")
+    requests = Requests()
+    notifier = DesktopNotifier(on_action=requests.put)
+    server = ControlServer(requests.ask)
+    try:
+        server.start()  # first, so a second copy is refused before it touches the camera
+        config, baseline, _ = _load_posture(args)
+        config = _with_break_every(config, args.break_every)
+        _plan_sampling(args, config, baseline)
+        source = open_live_source(args)
+    except (
+        AlreadyRunning,
+        CalibrationError,
+        CameraError,
+        CliError,
+        ConfigError,
+        ModelError,
+        OSError,
+    ) as exc:
+        server.stop()
+        log.error("could not start: %s", exc)
+        notifier.send("Sitwell could not start", str(exc).splitlines()[0])
+        return 2
+
+    previous = {
+        number: signal.signal(number, lambda *_: requests.put("quit"))
+        for number in (signal.SIGINT, signal.SIGTERM)
+    }
+    daemon = Daemon(
+        source,
+        Watcher(baseline, config, blink=not args.no_blink),
+        Nudger(config.nudge),
+        notifier,
+        requests,
+        rate=args.rate or (lambda _t: args.fps),
+        config=config.nudge,
+    )
+    stop_later = None
+    if args.seconds:
+        stop_later = threading.Timer(args.seconds, requests.put, args=("quit",))
+        stop_later.daemon = True
+        stop_later.start()
+    log.info("started (log file: %s)", log_path)
+    notifier.send("Sitwell is watching", "Pause or quit it from the applications menu.")
+    try:
+        daemon.run()
+    finally:
+        if stop_later is not None:
+            stop_later.cancel()
+        server.stop()
+        source.close()
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+    log.info("stopped\n%s", daemon.meter.report())
+    return 0
+
+
+def cmd_control(args: argparse.Namespace) -> int:
+    command = args.command
+    if command == "snooze" and args.minutes is not None:
+        command = f"snooze {args.minutes:g}"
+    try:
+        reply, code = send_command(command), 0
+    except NotRunning as exc:
+        reply, code = str(exc), 1
+    except OSError as exc:
+        reply, code = f"Sitwell did not answer: {exc}", 1
+    print(reply)
+    if args.notify:
+        DesktopNotifier().send("Sitwell", reply)
+    return code
+
+
+def cmd_install_launchers(args: argparse.Namespace) -> int:
+    directory = desktop.applications_dir()
+    if args.remove:
+        removed = desktop.remove(directory)
+        print(f"removed {len(removed)} menu entries from {directory}")
+        return 0
+    for path in desktop.install(sys.executable, directory):
+        print(f"wrote {path}")
+    print("Find them in the applications menu under Accessories, or search for Sitwell.")
+    return 0
 
 
 HANDLERS = {
@@ -441,6 +565,13 @@ HANDLERS = {
     "calibrate": cmd_calibrate,
     "posture": cmd_posture,
     "watch": cmd_watch,
+    "daemon": cmd_daemon,
+    "pause": cmd_control,
+    "resume": cmd_control,
+    "snooze": cmd_control,
+    "quit": cmd_control,
+    "status": cmd_control,
+    "install-launchers": cmd_install_launchers,
     "doctor": cmd_doctor,
     "run": cmd_run,
     "record": cmd_record,
