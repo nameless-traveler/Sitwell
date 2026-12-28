@@ -106,3 +106,46 @@ class StageTimer:
     def first_ms(self) -> dict[str, float]:
         """CPU milliseconds of the very first call to each stage (shows start-up costs)."""
         return {name: 1000 * s for name, s in self._first.items()}
+
+
+class ModeMeter:
+    """CPU use split by what the app was doing (watching, away, paused)."""
+
+    def __init__(
+        self,
+        clock: Callable[[], float] = time.monotonic,
+        cpu_time: Callable[[], float] = time.process_time,
+        cpu_count: int | None = None,
+    ) -> None:
+        self._clock = clock
+        self._cpu_time = cpu_time
+        self._cpu_count = cpu_count or os.cpu_count() or 1
+        self._totals: dict[str, list[float]] = {}  # mode -> [wall seconds, cpu seconds]
+        self._mode: str | None = None
+        self._since = (0.0, 0.0)
+
+    def _add_elapsed(self) -> None:
+        now = (self._clock(), self._cpu_time())
+        if self._mode is not None:
+            total = self._totals.setdefault(self._mode, [0.0, 0.0])
+            total[0] += now[0] - self._since[0]
+            total[1] += now[1] - self._since[1]
+        self._since = now
+
+    def switch(self, mode: str) -> None:
+        self._add_elapsed()
+        self._mode = mode
+
+    def report(self) -> str:
+        self._add_elapsed()
+        lines = []
+        for mode, (wall, cpu) in self._totals.items():
+            percent = 100 * cpu / wall if wall > 0 else 0.0
+            lines.append(
+                f"{mode:<9} Average CPU {percent:.1f}% of one core "
+                f"({percent / self._cpu_count:.1f}% of all {self._cpu_count} CPUs) "
+                f"over {wall:.0f} s"
+            )
+        peak_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+        lines.append(f"Peak RAM {peak_mb:.0f} MB")
+        return "\n".join(lines)

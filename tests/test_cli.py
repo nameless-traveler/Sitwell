@@ -1,3 +1,7 @@
+import signal
+import tempfile
+import threading
+import time
 from pathlib import Path
 
 import numpy as np
@@ -18,6 +22,10 @@ def isolated_files(monkeypatch, tmp_path):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg-state"))
+    with tempfile.TemporaryDirectory(prefix="sw") as folder:  # socket paths must be short
+        monkeypatch.setenv("SITWELL_SOCKET", f"{folder}/s")
+        yield
 
 
 def test_version_flag(capsys):
@@ -386,3 +394,115 @@ def test_watch_samples_fast_in_bursts(monkeypatch, tmp_path):
     monkeypatch.setattr(cli, "open_live_source", fake_source)
     assert main(["watch", "--baseline", str(baseline)]) == 0
     assert seen["rate"](0.0) == 2.0 and seen["rate"](55.0) == 12.0
+
+
+# --- the background app and its controls ----------------------------------------------------
+
+
+class Notes:
+    """Stands in for the desktop notifier."""
+
+    sent: list = []
+
+    def __init__(self, on_action=None):
+        pass
+
+    def send(self, title, body, actions=None):
+        Notes.sent.append((title, body))
+
+    def show_sticky(self, title, body, actions=None):
+        Notes.sent.append((title, body))
+
+    def dismiss(self, title, body):
+        Notes.sent.append((title, body))
+
+
+@pytest.fixture
+def notes(monkeypatch):
+    Notes.sent = []
+    monkeypatch.setattr(cli, "DesktopNotifier", Notes)
+    return Notes.sent
+
+
+class LiveCamera:
+    """A camera that shows good posture in real time."""
+
+    timer = None
+
+    def __init__(self, on_grab=lambda count: None):
+        self.points = synthetic.generate("good", 1)[0].points
+        self.start, self.count, self.closed = time.monotonic(), 0, False
+        self.on_grab = on_grab
+
+    def open(self):
+        pass
+
+    def release(self):
+        pass
+
+    def close(self):
+        self.closed = True
+
+    def grab(self):
+        self.count += 1
+        self.on_grab(self.count)
+        return Observation(time.monotonic() - self.start, self.points)
+
+
+@pytest.mark.parametrize("command", ["pause", "resume", "snooze", "quit", "status"])
+def test_controls_say_when_nothing_is_running(command, capsys, notes):
+    assert main([command, "--notify"]) == 1
+    assert "not running" in capsys.readouterr().out
+    assert notes == [("Sitwell", "Sitwell is not running")]
+
+
+def test_daemon_that_cannot_start_says_so_on_screen(notes):
+    assert main(["daemon"]) == 2  # no baseline yet
+    assert notes[0][0] == "Sitwell could not start"
+    assert "sitwell calibrate" in notes[0][1]
+
+
+def test_daemon_stops_cleanly_on_sigterm(monkeypatch, tmp_path, notes):
+    baseline = calibrated(tmp_path)
+    camera = LiveCamera(lambda n: signal.raise_signal(signal.SIGTERM) if n == 3 else None)
+    monkeypatch.setattr(cli, "open_live_source", lambda args: camera)
+    before = signal.getsignal(signal.SIGTERM)
+    assert main(["daemon", "--baseline", str(baseline), "--no-blink"]) == 0
+    assert camera.closed
+    assert signal.getsignal(signal.SIGTERM) == before
+    log = (tmp_path / "xdg-state" / "sitwell" / "sitwell.log").read_text()
+    assert "stopped" in log and "Peak RAM" in log
+
+
+def test_the_controls_reach_a_running_daemon(monkeypatch, tmp_path, notes):
+    baseline = calibrated(tmp_path)
+    monkeypatch.setattr(cli, "open_live_source", lambda args: LiveCamera())
+    replies = []
+
+    def operator():
+        for command in ("status", "pause", "status", "resume", "snooze 5", "quit"):
+            for _ in range(100):  # wait for the app to start listening
+                try:
+                    replies.append(cli.send_command(command))
+                    break
+                except cli.NotRunning:
+                    time.sleep(0.05)
+
+    thread = threading.Thread(target=operator)
+    thread.start()
+    # --seconds is a safety net so a failure cannot leave the test hanging
+    assert main(["daemon", "--baseline", str(baseline), "--no-blink", "--seconds", "20"]) == 0
+    thread.join(5)
+    assert replies[0].startswith("state: watching") and "Average CPU" in replies[0]
+    assert "camera is off" in replies[1]
+    assert replies[2].startswith("state: paused")
+    assert replies[3:5] == ["Watching", "No notifications for 5 minutes"]
+    assert replies[5].startswith("Sitwell stopped") and "Peak RAM" in replies[5]
+
+
+def test_install_launchers_adds_and_removes_menu_entries(capsys, tmp_path):
+    folder = tmp_path / "xdg-data" / "applications"
+    assert main(["install-launchers"]) == 0
+    assert (folder / "sitwell-start.desktop").exists()
+    assert main(["install-launchers", "--remove"]) == 0
+    assert list(folder.iterdir()) == []
